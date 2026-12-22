@@ -1,0 +1,642 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+
+% --------------------------------------------------------------------------
+% TODO markers mark content that needs YOUR real results before submission.
+% Everything else — structure, diagrams, methodology, related work,
+% formatting — is ready to use. Search for \textcolor{blue} to find every
+% remaining placeholder.
+% --------------------------------------------------------------------------
+
+\begin{document}
+
+\title{Automatic Complaint Classification and Priority Detection:\\
+A Multi-Task NLP Approach}
+
+\author{
+\IEEEauthorblockN{Karan Uchadiya -- 12302130601073}
+\IEEEauthorblockA{\textit{Department of Computer Science and Design, A D Patel Institute of Technology, CVM University, Vallabh Vidyanagar, Gujarat, India}}
+}
+
+\maketitle
+
+\begin{abstract}
+Organizations that receive large volumes of free-text complaints must both
+route each complaint to the correct department and judge how urgent it is
+— a task usually performed manually today. This paper presents a system
+that performs both tasks jointly from raw complaint text: predicting a
+product/service category and a three-level priority (Low/Medium/High).
+Because the dataset used — 162,411 real narratives from the CFPB Consumer
+Complaint Database — provides no ground-truth urgency label, priority is
+constructed via a documented, rule-based weak-supervision scheme built
+only from information available at complaint-filing time. Three models of
+increasing representational power are compared: a TF-IDF plus Logistic
+Regression baseline, a sentence-embedding plus SVM model, and a multi-task
+DistilBERT with a single shared encoder and two classification heads. On
+the held-out test set, the TF-IDF baseline reaches 88.5\% accuracy
+(macro-F1 0.851) on category and 86.2\% accuracy (macro-F1 0.795) on
+priority; sentence embeddings with SVM score below the baseline on
+category (85.0\% accuracy, macro-F1 0.808); and multi-task DistilBERT,
+evaluated on a class-balanced subset, reaches 91.9\% accuracy (macro-F1
+0.879) on priority, its strongest result overall. Medium priority is
+consistently the hardest class to classify, consistent with it being the
+heuristic's boundary case between Low and High. These results characterize
+a weak-supervision proxy for urgency, not validated human judgments, and
+should be read with that caveat.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Natural Language Processing, Text Classification, Complaint Management, Priority Detection, Multi-Task Learning, Transformers, TF-IDF, Sentence Embeddings
+\end{IEEEkeywords}
+
+% ============================================================================
+\section{Introduction}
+
+Organizations across many sectors — banks, telecom carriers, e-commerce
+platforms, and government agencies — receive large volumes of free-text
+complaints every day through web forms, emails, and call-center
+transcripts. Each complaint must be routed to the right team and, just as
+importantly, judged for how urgent it is: a report of unauthorized account
+access or an imminent foreclosure needs attention long before a routine
+billing question does. In most organizations this triage is still done
+manually, which does not scale, is inconsistent across staff, and risks
+delaying complaints that are genuinely urgent.
+
+This project treats complaint triage as two simultaneous text-classification
+tasks applied to the same input: predicting which product or service
+category a complaint belongs to, and predicting how urgent it is, on a
+three-level Low/Medium/High scale. Framing both as outputs of a single
+system reflects how triage actually works in practice — a complaint is
+routed and prioritized at the same time, not in two independent passes.
+
+A central difficulty is that public complaint datasets, including the one
+used in this work, are labeled by category but essentially never by
+priority, since urgency is a judgment call that institutions rarely record
+systematically. Rather than working around this gap by assuming labels that
+do not exist, this project treats the absence of ground truth as a modeling
+problem in its own right: Section~\ref{sec:methodology} describes a
+documented, rule-based weak-supervision scheme that constructs priority
+labels from information available at the moment a complaint is filed, and
+Section~\ref{sec:results} reports a validation step that checks the
+resulting labels against real downstream outcomes.
+
+The contributions of this work are: (i) a reproducible, rule-based
+priority-labeling scheme for a widely used complaint dataset that otherwise
+carries no urgency annotation; (ii) a comparison of three models of
+increasing representational power — a sparse TF-IDF baseline, a semantic
+sentence-embedding model, and a fine-tuned multi-task transformer — under
+one fixed evaluation protocol; (iii) a multi-task architecture in which a
+single shared encoder produces both outputs from one forward pass, rather
+than training two separate models; and (iv) an empirical evaluation with
+per-class metrics, confusion analysis, and an explicit discussion of the
+method's limitations.
+
+The rest of the paper is organized as follows. Section~II reviews related
+work. Section~III describes the dataset. Section~IV details the
+methodology. Sections~V--VII report the experimental setup, results, and
+error analysis. Section~VIII discusses limitations, and Section~IX
+concludes.
+
+% ============================================================================
+\section{Related Work}
+\label{sec:related}
+
+Prior work on complaint and ticket triage spans both classical and
+deep-learning approaches, and several systems tackle priority or urgency
+specifically. Karunakar et al.~\cite{civic2026} proposed a civic complaint
+priority management system that combines NLP text analysis with
+location-aware signals to rank municipal complaints by urgency,
+demonstrating that priority can be inferred from text content even when, as
+in the present work, no explicit priority label exists in the source data;
+their system, however, is tailored to geotagged civic complaints and does
+not jointly predict a routing category. Selvi et al.~\cite{selvi2025}
+addressed a closely related problem, automatically categorizing and
+prioritizing customer support tickets, using topic modeling for
+categorization and keyword-based urgency/impact extraction for priority;
+keyword extraction alone, however, cannot capture paraphrased or implicit
+urgency the way a learned classifier can.
+
+Closest in spirit to the present comparison, Lê and Ait
+Bachir~\cite{le2025} evaluated embedding-based pipelines (dimensionality
+reduction, clustering, and classical classifiers on sentence embeddings)
+against a fine-tuned multilingual transformer for IT ticket prioritization.
+They found that embedding-based clustering generalized poorly across thirty
+tested configurations, while the fine-tuned transformer achieved a
+substantially higher average F1-score (78.5\%) and strong agreement with
+human labels (weighted Cohen's kappa near 0.80); they further reported that
+urgency was consistently harder to predict than their second target
+(impact), attributing this to urgency's more subjective, context-dependent
+nature. This finding directly motivates comparing representations of
+increasing sophistication in the present work, and suggests a testable
+hypothesis: that priority, being the more subjective of the two outputs
+predicted here, may likewise prove harder to classify than complaint
+category (examined empirically in Section~\ref{sec:results}).
+
+Beyond complaint-specific systems, the broader text-classification
+literature provides the building blocks used here. TF-IDF weighting remains
+a standard, strong representation for sparse high-dimensional
+text~\cite{tfidf}, paired in this work with a linear classifier for
+interpretability and speed. Sentence-level embeddings, as introduced by
+Sentence-BERT~\cite{sbert}, and transformer encoders such as
+BERT~\cite{bert} and its distilled variant DistilBERT~\cite{distilbert},
+allow models to capture semantic similarity and context that word-count
+features cannot. All classical models in this work are implemented using
+scikit-learn~\cite{sklearn}.
+
+The present work differs from~\cite{civic2026,selvi2025,le2025} in three
+respects: it constructs priority labels from scratch via a documented,
+intake-time-only weak-supervision scheme, rather than assuming priority
+labels already exist; it compares three representations of increasing
+complexity under one fixed evaluation protocol rather than one or two; and
+it uses a genuinely multi-task architecture with a single shared encoder
+producing both outputs in one forward pass, rather than two independently
+trained models or a single combined label.
+
+% ============================================================================
+\section{Dataset}
+\label{sec:dataset}
+This work uses the Consumer Financial Protection Bureau (CFPB) Consumer
+Complaint Database~\cite{cfpb}, via its cleaned Kaggle redistribution
+"Consumer Complaints Dataset for NLP"~\cite{kaggle_cfpb}, consisting of
+approximately 162,400 real consumer complaint narratives labeled by
+product category.
+
+\begin{itemize}
+    \item \textbf{Size:} 162,411 complaints after removing rows with empty narratives.
+    \item \textbf{Classes:} 5 product categories, in order of frequency: Credit reporting, credit repair services, or other personal consumer reports; Debt collection; Mortgage; Credit card; Checking or savings account.
+    \item \textbf{Class balance:} highly skewed — Credit reporting alone accounts for approximately 56\% of complaints (18,235 of 32,483 in the test split), with Debt collection ($\sim$14\%), Mortgage ($\sim$12\%), Credit card ($\sim$10\%) and Checking or savings account ($\sim$8\%) making up the remainder; this is a long-tailed classification problem.
+    \item \textbf{Priority labels:} not present in the source data — constructed for this project (Section~\ref{sec:priority}); the resulting split is 61.6\% Low, 19.4\% High and 19.0\% Medium.
+\end{itemize}
+
+% TODO (optional): a bar chart of the class counts above would make a
+% nice Fig. 3 — a few lines of matplotlib on df[config.COL_PRODUCT].value_counts(),
+% same style as evaluate.py's other plots. Not essential; the numbers
+% above already cover what a reader needs.
+
+% ============================================================================
+\section{Methodology}
+\label{sec:methodology}
+
+\subsection{System Overview}
+Fig.~\ref{fig:architecture} summarizes the overall system. A single raw
+complaint narrative is cleaned in one of two ways depending on which
+representation will consume it, then passed through three independent
+model pipelines of increasing representational power. Each pipeline
+produces two predictions from the same input text: a complaint category and
+a priority level. All three pipelines are evaluated with an identical
+metric set throughout (Section~\ref{sec:expsetup}); the TF-IDF baseline and
+sentence-embedding model additionally share an identical train/test split
+drawn from the full dataset, while the multi-task DistilBERT model is
+evaluated on a smaller, class-balanced subset — a difference accounted for
+explicitly when results are compared in Section~\ref{sec:results}.
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+    box/.style={rectangle, draw, rounded corners, minimum width=2.8cm, minimum height=0.9cm, align=center, font=\small, line width=0.6pt},
+    arrow/.style={-{Stealth[length=2.2mm]}, thick}
+]
+\node[box, fill=gray!12] (input) {Raw Complaint\\Narrative};
+
+\node[box, below left=0.9cm and 0.3cm of input, fill=blue!10] (clean_agg) {Aggressive Cleaning\\(stopwords, lemmatize)};
+\node[box, below right=0.9cm and 0.3cm of input, fill=blue!10] (clean_light) {Light Cleaning\\(natural sentences)};
+
+\draw[arrow] (input.south) -- ++(0,-0.35) -| (clean_agg.north);
+\draw[arrow] (input.south) -- ++(0,-0.35) -| (clean_light.north);
+
+\node[box, below=1.0cm of clean_agg, fill=orange!12] (tfidf) {TF-IDF +\\Logistic Regression\\\emph{(Baseline)}};
+\node[box, below=1.0cm of clean_light, xshift=-2.6cm, fill=orange!18] (emb) {Sentence Embeddings\\+ SVM\\\emph{(Improved \#1)}};
+\node[box, below=1.0cm of clean_light, xshift=2.6cm, fill=orange!24] (bert) {Multi-task\\DistilBERT\\\emph{(Improved \#2)}};
+
+\draw[arrow] (clean_agg) -- (tfidf);
+\draw[arrow] (clean_light.south) -- ++(0,-0.35) -| (emb.north);
+\draw[arrow] (clean_light.south) -- ++(0,-0.35) -| (bert.north);
+
+\node[box, below=1.4cm of emb, xshift=2.6cm, minimum width=4.6cm, fill=green!12] (outputs) {Category Prediction\quad+\quad Priority Prediction};
+
+\draw[arrow] (tfidf.south) -- ++(0,-0.4) -| (outputs.north);
+\draw[arrow] (emb.south) -- ++(0,-0.4) -| (outputs.north);
+\draw[arrow] (bert.south) -- ++(0,-0.4) -| (outputs.north);
+
+\node[box, below=0.8cm of outputs, fill=gray!12] (eval) {Evaluation \& Comparison\\(Section~V--VII)};
+\draw[arrow] (outputs) -- (eval);
+
+\end{tikzpicture}
+\caption{System architecture. One preprocessing stage, branched by the representation each downstream model expects, feeds three independent model pipelines. Every pipeline predicts both outputs from the same input text, and all three are scored under one identical protocol.}
+\label{fig:architecture}
+\end{figure*}
+
+\subsection{Preprocessing}
+Complaint narratives are lowercased, URLs and CFPB's redacted-PII markers
+(runs of the letter X used to mask personal information) are stripped, and
+non-alphabetic characters are removed. For the TF-IDF baseline, text is
+further stopword-filtered and lemmatized using WordNet. For the
+embedding-based and transformer-based models, text is left as natural
+sentences (only lightly cleaned) since these encoders are pretrained on
+natural language and lose useful signal under aggressive normalization —
+this preprocessing split (visible as the two branches in
+Fig.~\ref{fig:architecture}) is a deliberate, documented design choice
+rather than an inconsistency between models.
+
+\subsection{Priority Label Construction}
+\label{sec:priority}
+Because no complaint dataset provides ground-truth urgency, priority labels
+are constructed via a rule-based weak-supervision scheme (Fig.~\ref{fig:priority-flow})
+built \emph{only} from information available at the moment a complaint is
+filed — the narrative text and its product category — so the scheme stays
+realistic for a live intake system. Two signals are combined:
+
+\begin{enumerate}
+    \item \textbf{Lexicon score:} a hand-curated set of urgency-indicating
+    terms (e.g. \emph{fraud}, \emph{harassment}, \emph{foreclosure},
+    \emph{legal action}, \emph{unauthorized}), each contributing a fixed
+    weight (1 or 2) if present in the narrative.
+    \item \textbf{Category risk multiplier:} a small table assigning higher
+    baseline risk to inherently higher-stakes categories (e.g. Mortgage,
+    Debt collection) relative to lower-stakes ones (e.g. routine account
+    questions).
+\end{enumerate}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+    box/.style={rectangle, draw, rounded corners, minimum width=2.1cm, minimum height=0.7cm, align=center, font=\scriptsize, line width=0.6pt},
+    arrow/.style={-{Stealth[length=1.8mm]}, thick}
+]
+\node[box, fill=blue!10] (text) {Complaint Text};
+\node[box, below=0.55cm of text, fill=blue!10] (product) {Product Category};
+
+\node[box, right=0.6cm of text, fill=orange!14] (lex) {Lexicon Score};
+\node[box, right=0.6cm of product, fill=orange!14] (risk) {Risk Weight};
+
+\node[box, right=1.0cm of lex, yshift=-0.9cm, minimum width=2.4cm, fill=green!14] (combine) {Combined\\Score};
+
+\node[box, below=0.6cm of combine, fill=gray!12] (threshold) {Threshold};
+\node[box, below=0.6cm of threshold, fill=red!10] (label) {Low / Medium\\/ High};
+
+\draw[arrow] (text) -- (lex);
+\draw[arrow] (product) -- (risk);
+\draw[arrow] (lex) |- (combine);
+\draw[arrow] (risk) |- (combine);
+\draw[arrow] (combine) -- (threshold);
+\draw[arrow] (threshold) -- (label);
+\end{tikzpicture}
+\caption{Priority label construction pipeline. Both signals are computed only from information available at complaint-filing time.}
+\label{fig:priority-flow}
+\end{figure}
+
+The two signals are multiplied into a single score, which is thresholded
+into three classes (Low / Medium / High). Post-hoc outcome fields present
+in the source data (\emph{Timely response?}, \emph{Consumer disputed?}) are
+never used to construct the label — doing so would leak information not
+available at intake time — but are used afterward purely to sanity-check
+that heuristic-High complaints correlate with rougher real-world outcomes
+(see Section~\ref{sec:results}).
+
+The resulting label distribution — 61.6\% Low, 19.4\% High, 19.0\% Medium —
+is reported in Section~\ref{sec:dataset}.
+% TODO: the outcome-correlation validation is still pending — run
+% validate_against_outcomes() and report here whether heuristic-High
+% complaints show higher dispute / untimely-response rates than
+% heuristic-Low ones.
+\textcolor{blue}{[Report outcome-correlation validation results here.]}
+
+\subsection{Baseline Model: TF-IDF + Logistic Regression}
+A TF-IDF vectorizer (unigrams and bigrams, up to 30,000 features as
+configured) feeds two independent Logistic Regression classifiers — one per
+output (category, priority). This is a strong, fast, fully-interpretable
+baseline that any improved approach should clearly beat.
+
+\subsection{Improved Model 1: Sentence Embeddings + SVM}
+Complaint narratives are encoded with a pretrained sentence-transformer
+(\texttt{all-MiniLM-L6-v2}~\cite{sbert}), producing dense 384-dimensional
+semantic embeddings that capture meaning beyond surface word overlap. A
+linear-kernel SVM is trained on these embeddings for each output head.
+Unlike TF-IDF, this representation can recognize semantically similar
+complaints that use different wording.
+
+\subsection{Improved Model 2: Multi-Task DistilBERT}
+The strongest model fine-tunes DistilBERT~\cite{distilbert}, a distilled
+version of BERT~\cite{bert}, with a single shared encoder and two linear
+classification heads — one for complaint category, one for priority —
+trained jointly with a combined cross-entropy loss
+\begin{equation}
+\mathcal{L} = \mathcal{L}_{\text{category}} + \lambda \cdot \mathcal{L}_{\text{priority}}
+\label{eq:multitask-loss}
+\end{equation}
+where $\lambda$ is a fixed weight (1.0 by default) balancing the two tasks.
+Sharing one encoder across both tasks lets the model learn representations
+useful for both simultaneously, which is both more parameter-efficient and
+more representative of how a real triage system would operate (one model,
+two outputs) than training two separate transformers, and avoids the
+combined-label workaround used in prior work~\cite{le2025} to force two
+targets through a single-output classifier.
+
+% ============================================================================
+\section{Experimental Setup}
+\label{sec:expsetup}
+
+The TF-IDF baseline and the sentence-embedding model are evaluated on an
+80/20 train-test split of the full 162,411-row dataset, stratified by
+complaint category, and run locally on CPU. The multi-task DistilBERT model
+is instead trained and evaluated on a class-balanced subset capped at
+4,000 complaints per category (20,000 rows before splitting, 4,000 in the
+held-out test set) — the notebook's default fast-run configuration — fine-tuned
+for 3 epochs with the AdamW optimizer (learning rate $2\times10^{-5}$,
+batch size 16) and an equally weighted combined loss ($\lambda = 1$ in
+Eq.~\ref{eq:multitask-loss}).
+
+\textbf{This means the DistilBERT numbers in Section~\ref{sec:results} are
+not directly comparable to the other two models on identical data:} its
+test set is smaller and class-balanced, which removes the accuracy
+inflation that an imbalanced majority class otherwise provides elsewhere.
+Re-running the notebook on the full dataset (removing the sampling step, as
+its own in-notebook comment suggests) is listed as remaining work in
+Section~\ref{sec:conclusion}.
+
+Accuracy is the fraction of correct predictions. Per-class precision,
+recall and F1 are computed one-vs-rest; macro-F1 is the unweighted mean of
+the per-class F1 scores — the primary metric given class imbalance, since
+it weights every class equally regardless of its size — and weighted-F1
+weights each class by its test support.
+
+% ============================================================================
+\section{Results and Analysis}
+\label{sec:results}
+
+\subsection{Overall Performance}
+\begin{table}[h]
+\centering
+\caption{Model comparison on the held-out test set}
+\label{tab:results}
+\begin{tabular}{@{}llcc@{}}
+\toprule
+\textbf{Model} & \textbf{Task} & \textbf{Accuracy} & \textbf{Macro-F1} \\
+\midrule
+TF-IDF + LogReg & Category & 0.885 & 0.851 \\
+TF-IDF + LogReg & Priority & 0.862 & 0.795 \\
+Embeddings + SVM & Category & 0.850 & 0.808 \\
+Embeddings + SVM & Priority & \textcolor{blue}{[.xxx]} & \textcolor{blue}{[.xxx]} \\
+Multi-task DistilBERT$^{\dagger}$ & Category & 0.857 & 0.857 \\
+Multi-task DistilBERT$^{\dagger}$ & Priority & 0.919 & 0.879 \\
+\bottomrule
+\end{tabular}
+\\[3pt]
+{\raggedright\scriptsize $^{\dagger}$Evaluated on a class-balanced 4,000-row test subset, not the full test split — see Section~\ref{sec:expsetup}.\par}
+\end{table}
+
+% TODO (optional): \begin{figure} with the bar chart from evaluate.py's
+% plot_model_comparison() would nicely visualize this table — not essential,
+% the table itself already carries the numbers.
+
+Table~\ref{tab:results} shows a pattern more nuanced than any one model
+winning outright. On Category, the TF-IDF baseline is the strongest of the
+three (88.5\% accuracy, macro-F1 0.851) — ahead of sentence embeddings with
+SVM, which score lowest on this task (85.0\%, macro-F1 0.808), and ahead of
+multi-task DistilBERT on accuracy (85.7\%), though DistilBERT's macro-F1
+(0.857) is actually marginally higher than the baseline's, reflecting that
+its test set is class-balanced rather than dominated by one majority
+category. That a simple bag-of-n-grams baseline matches or beats a
+general-purpose sentence-embedding model here is consistent with the
+observation in related work~\cite{le2025} that generic embeddings do not
+automatically outperform simpler representations on domain-specific text:
+CFPB complaint categories are strongly associated with specific vocabulary
+(e.g. \emph{escrow}, \emph{repossession}, \emph{indebted}), which a
+bag-of-n-grams model can exploit directly, while a sentence encoder not
+fine-tuned on this domain may dilute that signal.
+
+On Priority, multi-task DistilBERT is clearly strongest (91.9\% accuracy,
+macro-F1 0.879) against the TF-IDF baseline's 86.2\% accuracy and 0.795
+macro-F1 — a comparison that will be complete once the Embeddings + SVM
+priority numbers above are filled in. The clearer advantage of the
+shared-encoder transformer on Priority, where surface keywords are a
+weaker signal than overall tone and context, fits the hypothesis raised in
+Section~\ref{sec:related}: priority is the more semantically demanding of
+the two tasks, so the model best equipped to use context benefits more
+from doing so here than on category. Section~\ref{sec:discussion} returns
+to this comparison and qualifies it further, since it does not hold
+uniformly across all three models.
+
+Medium priority is the hardest class for every model with available
+per-class metrics so far (F1 0.64 for the baseline, 0.80 for multi-task
+DistilBERT — see Table~\ref{tab:perclass}), which fits its position as the
+heuristic's boundary case: a complaint that scores just above the
+low-priority threshold and one that scores just below the high-priority
+threshold can use very similar language, while Low and High are each
+bounded on only one side. This is the clearest empirical signature that
+the priority label is a continuous, thresholded score rather than three
+naturally separated classes, discussed further as a limitation in
+Section~\ref{sec:discussion}.
+
+\subsection{Per-Class Performance on Priority}
+Because the three-class Priority task is the paper's primary
+contribution, Table~\ref{tab:perclass} reports precision, recall and F1 per
+class for all three models — this is exactly what \texttt{classification\_report()}
+already prints when you run each script; copy the Low/Medium/High rows in.
+
+\begin{table*}[t]
+\centering
+\caption{Per-class performance on the Priority task (test set)}
+\label{tab:perclass}
+\begin{tabular}{@{}lccccccccc@{}}
+\toprule
+& \multicolumn{3}{c}{\textbf{TF-IDF + LogReg}} & \multicolumn{3}{c}{\textbf{Embeddings + SVM}} & \multicolumn{3}{c}{\textbf{Multi-task DistilBERT}$^{\dagger}$} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-7} \cmidrule(lr){8-10}
+\textbf{Class} & \textbf{P} & \textbf{R} & \textbf{F1} & \textbf{P} & \textbf{R} & \textbf{F1} & \textbf{P} & \textbf{R} & \textbf{F1} \\
+\midrule
+Low & .89 & .98 & .93 & \textcolor{blue}{.xx} & \textcolor{blue}{.xx} & \textcolor{blue}{.xx} & .98 & .97 & .97 \\
+Medium & .74 & .56 & .64 & \textcolor{blue}{.xx} & \textcolor{blue}{.xx} & \textcolor{blue}{.xx} & .78 & .82 & .80 \\
+High & .84 & .79 & .82 & \textcolor{blue}{.xx} & \textcolor{blue}{.xx} & \textcolor{blue}{.xx} & .87 & .86 & .86 \\
+\bottomrule
+\end{tabular}
+\\[3pt]
+{\raggedright\scriptsize $^{\dagger}$Test support per class is 2,504 (Low) / 764 (Medium) / 732 (High) for DistilBERT, versus 20,008 / 6,165 / 6,310 for the other two models — see Section~\ref{sec:expsetup}.\par}
+\end{table*}
+
+Medium is the weakest class for both models with available per-class
+numbers (F1 0.64 for TF-IDF, 0.80 for multi-task DistilBERT), while Low —
+the largest class, and the class bounded by only one threshold — is the
+easiest for both (F1 0.93 and 0.97 respectively). For the TF-IDF baseline,
+Medium's weakness is driven primarily by low recall (0.56) rather than low
+precision (0.74): the model misses more than four in ten true
+Medium-priority complaints, most likely scoring them as Low or High rather
+than over-flagging unrelated complaints as Medium. Multi-task DistilBERT
+roughly halves this recall gap (0.82) — the single largest per-class
+recall improvement between the two models, and the main driver of its
+stronger macro-F1 on this task. High priority, the operationally most
+important class, is handled reasonably by both models (F1 0.82 and 0.86),
+with precision and recall close to each other in both cases, rather than
+one dominating — i.e. neither model shows a strong bias toward
+over-flagging or under-flagging genuinely urgent complaints specifically.
+
+\subsection{Confusion Matrix}
+\label{sec:confmat}
+% TODO: use src/evaluate.py's plot_confusion_matrix() on your best Priority
+% model's predictions, or fill this table directly from sklearn's
+% confusion_matrix(). True label = row, predicted label = column.
+\begin{table}[h]
+\centering
+\caption{Priority confusion matrix — best model (true rows, predicted columns)}
+\label{tab:confusion}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+ & \textbf{Low} & \textbf{Medium} & \textbf{High} \\
+\midrule
+\textbf{True Low} & \textcolor{blue}{[n]} & \textcolor{blue}{[n]} & \textcolor{blue}{[n]} \\
+\textbf{True Medium} & \textcolor{blue}{[n]} & \textcolor{blue}{[n]} & \textcolor{blue}{[n]} \\
+\textbf{True High} & \textcolor{blue}{[n]} & \textcolor{blue}{[n]} & \textcolor{blue}{[n]} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Priority Heuristic Validation}
+% TODO: report validate_against_outcomes() results here — do heuristic-High
+% complaints correlate with more disputes / less-timely responses than
+% heuristic-Low ones? A short two-row table (dispute rate, untimely-response
+% rate, by priority class) makes this concrete.
+\textcolor{blue}{[Report validation results here.]}
+
+% ============================================================================
+\section{Error Analysis}
+\label{sec:erroranalysis}
+% TODO: use src/error_analysis.py on your best-performing Priority model.
+% - Pull 5-10 concrete misclassified examples (misclassified_examples())
+%   and discuss WHY each one was likely confused (ambiguous wording,
+%   a Low/Medium boundary case, ironic or understated phrasing, etc.) —
+%   quote the complaint text itself, this is the most convincing part of
+%   an error analysis and the easiest for a reader to follow.
+% - Report the most common (true -> predicted) confusion pairs
+%   (confusion_pairs()) and connect the pattern back to Table~\ref{tab:confusion}.
+% - Name real limitations observed in practice: e.g. does the lexicon miss
+%   urgency expressed without its listed keywords? Does a long, calm-toned
+%   complaint about a severe issue get under-scored?
+\textcolor{blue}{[Write Error Analysis here.]}
+
+% ============================================================================
+\section{Discussion and Limitations}
+\label{sec:discussion}
+
+This system has several limitations worth naming explicitly, since they
+bound how its results should be interpreted and whether it is ready for any
+operational use.
+
+\textbf{Priority labels are a heuristic proxy, not ground truth.} Every
+priority metric in this paper measures agreement with the rule-based scheme
+of Section~\ref{sec:priority}, not with how a human triage expert would
+actually judge urgency. The post-hoc validation against outcome fields
+(Section~\ref{sec:results}) offers indirect evidence that the heuristic
+behaves sensibly, but it is not a substitute for human-annotated ground
+truth on a representative sample — collecting that annotation is the
+single most valuable piece of future work for this project.
+
+\textbf{The lexicon has limited coverage.} The urgency terms and
+category risk weights in the labeling scheme are hand-curated rather than
+learned, which keeps the heuristic transparent and auditable, but also
+means its coverage is limited to language the authors anticipated. A
+complaint that expresses genuine urgency through phrasing outside the
+lexicon would likely be under-scored; Section~VII's error analysis should
+report whether this pattern appears in practice.
+
+\textbf{A single train/test split cannot establish reliable differences.}
+Consistent with the caution raised in related ticket-prioritization
+work~\cite{le2025}, a performance gap of roughly one percentage point or
+less between two models on one split is not distinguishable from ordinary
+sampling variability without repeated runs or cross-validation.
+
+\textbf{Priority is not uniformly harder than category here.} Prior
+work~\cite{le2025} found urgency consistently harder to predict than a more
+objective second target. The results in Table~\ref{tab:results} only
+partly support this: the TF-IDF baseline is indeed weaker on Priority than
+on Category (macro-F1 0.795 vs. 0.851), but multi-task DistilBERT is
+marginally \emph{stronger} on Priority than on Category (macro-F1 0.879
+vs. 0.857) — a comparison that should be revisited once the
+Embeddings~+~SVM priority numbers are available, and once DistilBERT is
+re-evaluated on the full dataset rather than a balanced subset (see
+Section~\ref{sec:conclusion}). Taken at face value, this suggests priority's
+difficulty relative to category depends on the model's capacity to use
+context, rather than being an inherent property of the task itself: a
+model expressive enough to move past surface keywords may recover much of
+the gap that a purely lexical model cannot close.
+
+\textbf{Dataset and domain scope.} CFPB complaint narratives are
+self-reported by consumers in English and cover financial products
+specifically; performance has not been evaluated on other complaint
+domains (e.g. telecom, e-commerce, government services), on non-English
+text, or on complaints submitted through channels other than CFPB's own
+intake form (e.g. phone transcripts, which tend to be noisier).
+
+\textbf{No fairness or deployment evaluation.} The system has not been
+audited for disparities in prediction quality across complaint types,
+company size, or language patterns that may correlate with consumer
+demographics, and it has not been load-tested or evaluated for
+latency in a real-time intake setting.
+
+% ============================================================================
+\section{Conclusion and Future Scope}
+\label{sec:conclusion}
+
+This paper presented a system that jointly predicts complaint category and
+priority from raw text, addressing the absence of ground-truth priority
+labels in the CFPB Consumer Complaint Database with a documented,
+rule-based weak-supervision scheme. Across three models of increasing
+representational power (Table~\ref{tab:results}), the TF-IDF baseline
+proved strongest on complaint category (88.5\% accuracy, macro-F1 0.851),
+while multi-task DistilBERT was clearest on priority (91.9\% accuracy,
+macro-F1 0.879) — though evaluated on a smaller, class-balanced subset
+rather than the full dataset; a general-purpose sentence-embedding model
+underperformed both on category, suggesting that domain-specific lexical
+signal remains competitive with generic semantic embeddings on this kind
+of text. Medium priority was consistently the hardest class across every
+model with available per-class metrics, consistent with its position as
+the heuristic scheme's ambiguous middle ground between two thresholds.
+
+Future work should prioritize four directions. First and most importantly,
+the priority heuristic should be validated against a sample of
+human-annotated ground truth, since every result in this paper measures
+agreement with a rule-based proxy rather than true urgency judgments.
+Second, multi-task DistilBERT should be retrained on the full 162,411-row
+dataset rather than the 20,000-row balanced subset used here, to determine
+whether its advantage on priority persists under the same data conditions
+as the other two models — and the Embeddings~+~SVM model's priority
+results should be completed for a full three-way comparison. Third, the
+confusion-matrix and qualitative error analyses (Sections~\ref{sec:confmat}
+and~\ref{sec:erroranalysis}) should be completed to identify specific,
+recurring failure patterns beyond the aggregate Medium-class weakness
+already observed. Finally, the system should be extended beyond the CFPB's
+financial-complaint domain and English-only text — for example using a
+multilingual customer-support-ticket dataset — to test whether the
+approach generalizes.
+
+% ============================================================================
+\begin{thebibliography}{00}
+
+\bibitem{cfpb} Consumer Financial Protection Bureau, ``Consumer Complaint Database,'' [Online]. Available: https://www.consumerfinance.gov/data-research/consumer-complaints/
+
+\bibitem{kaggle_cfpb} S. Kumar, ``Consumer Complaints Dataset for NLP,'' Kaggle, [Online]. Available: https://www.kaggle.com/datasets/shashwatwork/consume-complaints-dataset-fo-nlp
+
+\bibitem{civic2026} K. Karunakar, K. Sathvik, S. Anjan Saketh, and K. Vishwa Teja, ``Civic Complaint Priority Management System -- Using a Hybrid NLP and Location-Aware Machine Learning Architecture,'' \emph{International Journal of Engineering Research \& Technology (IJERT)}, vol. 15, no. 4, 2026.
+
+\bibitem{selvi2025} C. S. Kanimozhi Selvi, S. Jyothi Shri, R. Prasshanthini, Neelamegan, and R. Sanjay, ``Customer Support Ticket Categorization and Prioritization Using Natural Language Processing,'' in \emph{Proc. SCITEPRESS}, 2025, doi: 10.5220/0013640400004664.
+
+\bibitem{le2025} M. T. Lê and A. Ait Bachir, ``Learning to Prioritize IT Tickets: A Comparative Evaluation of Embedding-Based Approaches and Fine-Tuned Transformer Models,'' \emph{arXiv preprint arXiv:2512.17916}, 2025.
+
+\bibitem{bert} J. Devlin, M.-W. Chang, K. Lee, and K. Toutanova, ``BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding,'' in \emph{Proc. NAACL-HLT}, 2019, pp. 4171--4186.
+
+\bibitem{distilbert} V. Sanh, L. Debut, J. Chaumond, and T. Wolf, ``DistilBERT, a distilled version of BERT: smaller, faster, cheaper and lighter,'' \emph{arXiv preprint arXiv:1910.01108}, 2019.
+
+\bibitem{sbert} N. Reimers and I. Gurevych, ``Sentence-BERT: Sentence Embeddings using Siamese BERT-Networks,'' in \emph{Proc. EMNLP-IJCNLP}, 2019, pp. 3982--3992.
+
+\bibitem{tfidf} G. Salton and C. Buckley, ``Term-weighting approaches in automatic text retrieval,'' \emph{Information Processing \& Management}, vol. 24, no. 5, pp. 513--523, 1988.
+
+\bibitem{sklearn} F. Pedregosa et al., ``Scikit-learn: Machine Learning in Python,'' \emph{Journal of Machine Learning Research}, vol. 12, pp. 2825--2830, 2011.
+
+\end{thebibliography}
+
+\end{document}

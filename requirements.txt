@@ -1,0 +1,15 @@
+# Baseline + preprocessing (works fully offline)
+pandas
+scikit-learn
+nltk
+matplotlib
+
+# Improved model 1: sentence embeddings (needs internet once, to download
+# the pretrained encoder from Hugging Face)
+sentence-transformers
+
+# Improved model 2: multi-task DistilBERT — install these only where you'll
+# run notebooks/multitask_distilbert_colab.ipynb (Colab already has them)
+torch
+transformers
+accelerate
